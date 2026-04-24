@@ -405,49 +405,165 @@ impl PdfImageExtractor {
         let pages = self.document.get_pages();
 
         for (page_num, page_id) in pages.iter() {
-            let images = self
-                .document
-                .get_page_images(*page_id)
-                .map_err(|e| PdfError::MetadataExtractionFailed(format!("Failed to get page images: {}", e)))?;
+            let page_dict = match self.document.get_dictionary(*page_id) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            let resources = match self.document.get_dict_in_dict(page_dict, b"Resources") {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let mut img_index = 0usize;
+            self.collect_images_from_resources(
+                resources,
+                *page_num as usize,
+                &mut img_index,
+                &mut all_images,
+                0,
+            );
+        }
 
-            for (img_index, img) in images.iter().enumerate() {
-                let filters = img.filters.clone().unwrap_or_default();
+        Ok(all_images)
+    }
+
+    /// Recursively collect images from a PDF resource dictionary.
+    ///
+    /// Walks the `XObject` sub-dictionary and:
+    /// - Collects every entry with `Subtype = Image` as a `PdfImage`.
+    /// - Recurses into every entry with `Subtype = Form` (up to `MAX_FORM_DEPTH`
+    ///   levels) so that images nested inside Form XObjects — a common structure
+    ///   for tiled technical drawings — are not silently dropped.
+    ///
+    /// Previously, kreuzberg delegated this scan to `lopdf::get_page_images`,
+    /// which only looks at the page-level resource dict and never descends into
+    /// Form XObjects.  That caused all images inside a Form XObject (e.g. 86
+    /// raster tiles composing a single figure) to be invisible to the extractor.
+    fn collect_images_from_resources(
+        &self,
+        resources: &lopdf::Dictionary,
+        page_number: usize,
+        img_index: &mut usize,
+        out: &mut Vec<PdfImage>,
+        depth: usize,
+    ) {
+        // Guard against pathological or cyclic Form XObject chains.
+        const MAX_FORM_DEPTH: usize = 8;
+        if depth > MAX_FORM_DEPTH {
+            tracing::debug!(
+                page_number,
+                depth,
+                "PDF image extraction: max Form XObject recursion depth reached, stopping"
+            );
+            return;
+        }
+
+        let xobject_dict = match self.document.get_dict_in_dict(resources, b"XObject") {
+            Ok(d) => d,
+            Err(_) => return, // XObject is optional
+        };
+
+        for (_, xvalue) in xobject_dict.iter() {
+            use lopdf::Object;
+
+            let id = match xvalue.as_reference() {
+                Ok(id) => id,
+                Err(_) => continue,
+            };
+            let stream = match self.document.get_object(id).and_then(|o| o.as_stream().map(|s| s.clone())) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let dict = &stream.dict;
+
+            let subtype = match dict.get(b"Subtype").and_then(|o| o.as_name()) {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+
+            if subtype == b"Image" {
+                // Collect this image.
+                let width = match dict.get(b"Width").and_then(|o| o.as_i64()) {
+                    Ok(w) => w,
+                    Err(_) => continue,
+                };
+                let height = match dict.get(b"Height").and_then(|o| o.as_i64()) {
+                    Ok(h) => h,
+                    Err(_) => continue,
+                };
+                let color_space = match dict.get(b"ColorSpace") {
+                    Ok(cs) => match cs {
+                        Object::Array(array) => array[0]
+                            .as_name()
+                            .ok()
+                            .map(|n| String::from_utf8_lossy(n).to_string()),
+                        Object::Name(name) => Some(String::from_utf8_lossy(name).to_string()),
+                        _ => None,
+                    },
+                    Err(_) => None,
+                };
+                let bits_per_component = dict.get(b"BitsPerComponent").and_then(|o| o.as_i64()).ok();
+                let mut filters = vec![];
+                if let Ok(filter) = dict.get(b"Filter") {
+                    match filter {
+                        Object::Array(array) => {
+                            for obj in array.iter() {
+                                if let Ok(name) = obj.as_name() {
+                                    filters.push(String::from_utf8_lossy(name).to_string());
+                                }
+                            }
+                        }
+                        Object::Name(name) => {
+                            filters.push(String::from_utf8_lossy(name).to_string());
+                        }
+                        _ => {}
+                    }
+                }
 
                 #[cfg(feature = "pdf")]
-                let (palette, palette_base_channels) = extract_indexed_palette(img.origin_dict, &self.document)
+                let (palette, palette_base_channels) = extract_indexed_palette(dict, &self.document)
                     .map(|(p, ch)| (Some(p), ch))
                     .unwrap_or((None, 0));
 
                 #[cfg(feature = "pdf")]
                 let (data, decoded_format) = decode_image_data(
-                    img.content,
+                    &stream.content,
                     &filters,
-                    img.color_space.as_deref(),
-                    img.width,
-                    img.height,
-                    img.bits_per_component,
+                    color_space.as_deref(),
+                    width,
+                    height,
+                    bits_per_component,
                     palette.as_deref(),
                     palette_base_channels,
                 );
 
                 #[cfg(not(feature = "pdf"))]
-                let (data, decoded_format) = (Bytes::from(img.content.to_vec()), "raw".to_string());
+                let (data, decoded_format) = (Bytes::from(stream.content.clone()), "raw".to_string());
 
-                all_images.push(PdfImage {
-                    page_number: *page_num as usize,
-                    image_index: img_index + 1,
-                    width: img.width,
-                    height: img.height,
-                    color_space: img.color_space.clone(),
-                    bits_per_component: img.bits_per_component,
+                *img_index += 1;
+                out.push(PdfImage {
+                    page_number,
+                    image_index: *img_index,
+                    width,
+                    height,
+                    color_space,
+                    bits_per_component,
                     filters,
                     data,
                     decoded_format,
                 });
+            } else if subtype == b"Form" {
+                // Recurse into the Form XObject's own resource dictionary.
+                if let Ok(form_resources) = dict.get(b"Resources").and_then(|r| r.as_dict()) {
+                    self.collect_images_from_resources(
+                        form_resources,
+                        page_number,
+                        img_index,
+                        out,
+                        depth + 1,
+                    );
+                }
             }
         }
-
-        Ok(all_images)
     }
 
     pub(crate) fn extract_images_from_page(&self, page_number: u32) -> Result<Vec<PdfImage>> {
@@ -456,48 +572,18 @@ impl PdfImageExtractor {
             .get(&page_number)
             .ok_or(PdfError::PageNotFound(page_number as usize))?;
 
-        let images = self
-            .document
-            .get_page_images(*page_id)
-            .map_err(|e| PdfError::MetadataExtractionFailed(format!("Failed to get page images: {}", e)))?;
+        let page_dict = match self.document.get_dictionary(*page_id) {
+            Ok(d) => d,
+            Err(_) => return Ok(vec![]),
+        };
+        let resources = match self.document.get_dict_in_dict(page_dict, b"Resources") {
+            Ok(r) => r,
+            Err(_) => return Ok(vec![]),
+        };
 
         let mut page_images = Vec::new();
-        for (img_index, img) in images.iter().enumerate() {
-            let filters = img.filters.clone().unwrap_or_default();
-
-            #[cfg(feature = "pdf")]
-            let (palette, palette_base_channels) = extract_indexed_palette(img.origin_dict, &self.document)
-                .map(|(p, ch)| (Some(p), ch))
-                .unwrap_or((None, 0));
-
-            #[cfg(feature = "pdf")]
-            let (data, decoded_format) = decode_image_data(
-                img.content,
-                &filters,
-                img.color_space.as_deref(),
-                img.width,
-                img.height,
-                img.bits_per_component,
-                palette.as_deref(),
-                palette_base_channels,
-            );
-
-            #[cfg(not(feature = "pdf"))]
-            let (data, decoded_format) = (Bytes::from(img.content.to_vec()), "raw".to_string());
-
-            page_images.push(PdfImage {
-                page_number: page_number as usize,
-                image_index: img_index + 1,
-                width: img.width,
-                height: img.height,
-                color_space: img.color_space.clone(),
-                bits_per_component: img.bits_per_component,
-                filters,
-                data,
-                decoded_format,
-            });
-        }
-
+        let mut img_index = 0usize;
+        self.collect_images_from_resources(resources, page_number as usize, &mut img_index, &mut page_images, 0);
         Ok(page_images)
     }
 
@@ -524,7 +610,6 @@ pub(crate) fn extract_images_from_pdf_with_password(pdf_bytes: &[u8], password: 
 /// Returns the number of images successfully re-extracted.
 #[cfg(feature = "pdf")]
 pub(crate) fn reextract_raw_images_via_pdfium(pdf_bytes: &[u8], images: &mut [PdfImage]) -> Result<u32> {
-    use image::ImageEncoder;
     use pdfium_render::prelude::*;
 
     let needs_fallback = images
@@ -553,37 +638,90 @@ pub(crate) fn reextract_raw_images_via_pdfium(pdf_bytes: &[u8], images: &mut [Pd
             continue;
         };
 
-        // Find the nth image object on this page (image_index is 1-indexed)
+        // Find the nth image object on this page (image_index is 1-indexed).
+        // Recurse into XObjectForm objects so that images nested inside Form
+        // XObjects (e.g. tiled technical drawings) are reachable.
         let target_index = img.image_index;
         let mut current_image = 0usize;
+        let mut found = false;
 
-        for obj in page.objects().iter() {
-            if let Some(image_obj) = obj.as_image_object() {
-                current_image += 1;
-                if current_image == target_index {
-                    if let Ok(dynamic_image) = image_obj.get_processed_image(&document) {
-                        let w = dynamic_image.width();
-                        let h = dynamic_image.height();
-                        let rgba = dynamic_image.to_rgba8();
-                        let mut png_buf: Vec<u8> = Vec::new();
-                        if image::codecs::png::PngEncoder::new(&mut png_buf)
-                            .write_image(rgba.as_raw(), w, h, image::ExtendedColorType::Rgba8)
-                            .is_ok()
-                        {
-                            img.data = Bytes::from(png_buf);
-                            img.decoded_format = "png".to_string();
-                            img.width = w as i64;
-                            img.height = h as i64;
-                            reextracted += 1;
-                        }
-                    }
-                    break;
-                }
+        'outer: for obj in page.objects().iter() {
+            if collect_image_from_pdfium_obj(
+                &obj,
+                &document,
+                target_index,
+                &mut current_image,
+                img,
+                &mut reextracted,
+            ) {
+                found = true;
+                break 'outer;
             }
+        }
+
+        if !found {
+            tracing::debug!(
+                page = img.page_number,
+                target_index,
+                "pdfium fallback: image index {} not found among {} objects",
+                target_index,
+                current_image,
+            );
         }
     }
 
     Ok(reextracted)
+}
+
+/// Walk a single pdfium page object and its nested children, looking for the
+/// image at `target_index` (1-based global counter across the page).
+///
+/// Returns `true` if the target image was found and processed.
+#[cfg(feature = "pdf")]
+fn collect_image_from_pdfium_obj(
+    obj: &pdfium_render::prelude::PdfPageObject<'_>,
+    document: &pdfium_render::prelude::PdfDocument<'_>,
+    target_index: usize,
+    current_image: &mut usize,
+    img: &mut PdfImage,
+    reextracted: &mut u32,
+) -> bool {
+    use image::ImageEncoder;
+    use pdfium_render::prelude::PdfPageObject;
+
+    match obj {
+        PdfPageObject::Image(image_obj) => {
+            *current_image += 1;
+            if *current_image == target_index {
+                if let Ok(dynamic_image) = image_obj.get_processed_image(document) {
+                    let w = dynamic_image.width();
+                    let h = dynamic_image.height();
+                    let rgba = dynamic_image.to_rgba8();
+                    let mut png_buf: Vec<u8> = Vec::new();
+                    if image::codecs::png::PngEncoder::new(&mut png_buf)
+                        .write_image(rgba.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+                        .is_ok()
+                    {
+                        img.data = Bytes::from(png_buf);
+                        img.decoded_format = "png".to_string();
+                        img.width = w as i64;
+                        img.height = h as i64;
+                        *reextracted += 1;
+                    }
+                }
+                return true;
+            }
+        }
+        PdfPageObject::XObjectForm(form_obj) => {
+            for child in form_obj.iter() {
+                if collect_image_from_pdfium_obj(&child, document, target_index, current_image, img, reextracted) {
+                    return true;
+                }
+            }
+        }
+        _ => {}
+    }
+    false
 }
 
 #[cfg(test)]
@@ -734,6 +872,95 @@ mod tests {
             data.starts_with(b"\x89PNG\r\n\x1a\n"),
             "Decoded data should be a valid PNG"
         );
+    }
+
+    /// Regression test for issue #788: images nested inside Form XObjects must
+    /// be extracted. Previously, `lopdf::get_page_images` only scanned the
+    /// page-level Resources dict and silently skipped Form-nested images.
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn test_extract_images_nested_in_form_xobject() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use lopdf::{Document, Object, Stream, dictionary};
+        use std::io::Write;
+
+        // 1×1 DeviceRGB pixel compressed with FlateDecode
+        let raw_pixel = vec![255u8, 0u8, 0u8];
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw_pixel).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut doc = Document::with_version("1.4");
+
+        // Image XObject (nested — NOT directly on the page)
+        let image_stream = Stream::new(
+            dictionary! {
+                "Type" => Object::Name(b"XObject".to_vec()),
+                "Subtype" => Object::Name(b"Image".to_vec()),
+                "Width" => 1i64,
+                "Height" => 1i64,
+                "ColorSpace" => Object::Name(b"DeviceRGB".to_vec()),
+                "BitsPerComponent" => 8i64,
+                "Filter" => Object::Name(b"FlateDecode".to_vec())
+            },
+            compressed,
+        );
+        let image_id = doc.add_object(image_stream);
+
+        // Form XObject whose Resources contain the image
+        let form_stream = Stream::new(
+            dictionary! {
+                "Type" => Object::Name(b"XObject".to_vec()),
+                "Subtype" => Object::Name(b"Form".to_vec()),
+                "BBox" => Object::Array(vec![0i64.into(), 0i64.into(), 10i64.into(), 10i64.into()]),
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! {
+                        "Im0" => Object::Reference(image_id)
+                    }
+                }
+            },
+            b"/Im0 Do".to_vec(),
+        );
+        let form_id = doc.add_object(form_stream);
+
+        // Page whose Resources reference only the Form (not the Image)
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Page".to_vec()),
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => Object::Array(vec![0i64.into(), 0i64.into(), 100i64.into(), 100i64.into()]),
+            "Resources" => dictionary! {
+                "XObject" => dictionary! {
+                    "Form1" => Object::Reference(form_id)
+                }
+            }
+        });
+        doc.set_object(
+            pages_id,
+            dictionary! {
+                "Type" => Object::Name(b"Pages".to_vec()),
+                "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+                "Count" => 1i64
+            },
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Catalog".to_vec()),
+            "Pages" => Object::Reference(pages_id)
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+
+        let images = extract_images_from_pdf(&pdf_bytes).expect("should parse PDF");
+        assert_eq!(
+            images.len(),
+            1,
+            "image nested inside Form XObject must be found"
+        );
+        assert_eq!(images[0].width, 1);
+        assert_eq!(images[0].height, 1);
     }
 
     #[cfg(feature = "pdf")]
