@@ -1479,7 +1479,7 @@ BibTeX bibliography metadata.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `entry_count` | `usize` | — | Number of entrys |
+| `entry_count` | `usize` | — | Number of entries |
 | `citation_keys` | `Vec<String>` | `vec![]` | Citation keys |
 | `authors` | `Vec<String>` | `vec![]` | Authors |
 | `year_range` | `Option<YearRange>` | `Default::default()` | Year range (year range) |

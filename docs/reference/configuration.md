@@ -1012,7 +1012,7 @@ BibTeX bibliography metadata.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `entry_count` | `int` | — | Number of entrys |
+| `entry_count` | `int` | — | Number of entries |
 | `citation_keys` | `list[str]` | `[]` | Citation keys |
 | `authors` | `list[str]` | `[]` | Authors |
 | `year_range` | `YearRange | None` | `None` | Year range (year range) |
