@@ -7707,10 +7707,11 @@ impl KreuzbergApi {
         config: &TokenReductionConfig,
         language_hint: Option<String>,
     ) -> PhpResult<Vec<String>> {
+        let texts_refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
         let config_json = serde_json::to_string(&config).map_err(|e| format!("{e}"))?;
         let config_core: kreuzberg::TokenReductionConfig =
             serde_json::from_str(&config_json).map_err(|e| format!("{e}"))?;
-        let result = kreuzberg::text::batch_reduce_tokens(&texts, &config_core, language_hint.as_deref())
+        let result = kreuzberg::text::batch_reduce_tokens(&texts_refs, &config_core, language_hint.as_deref())
             .map_err(|e| ext_php_rs::exception::PhpException::default(e.to_string()))?;
         Ok(result)
     }
@@ -7790,9 +7791,10 @@ impl KreuzbergApi {
     }
 
     pub fn chunk_texts_batch(texts: Vec<String>, config: &ChunkingConfig) -> PhpResult<Vec<ChunkingResult>> {
+        let texts_refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
         let config_json = serde_json::to_string(&config).map_err(|e| format!("{e}"))?;
         let config_core: kreuzberg::ChunkingConfig = serde_json::from_str(&config_json).map_err(|e| format!("{e}"))?;
-        let result = kreuzberg::chunking::core::chunk_texts_batch(&texts, &config_core)
+        let result = kreuzberg::chunking::core::chunk_texts_batch(&texts_refs, &config_core)
             .map_err(|e| ext_php_rs::exception::PhpException::default(e.to_string()))?;
         Ok(result.into_iter().map(Into::into).collect())
     }
@@ -9700,7 +9702,7 @@ impl From<EmailAttachment> for kreuzberg::EmailAttachment {
             mime_type: val.mime_type,
             size: val.size.map(|v| v as usize),
             is_image: val.is_image,
-            data: val.data.map(Into::into),
+            data: val.data.map(Into::into).map(Into::into),
         }
     }
 }

@@ -3317,11 +3317,12 @@ pub fn batch_reduce_tokens(
     config: JsTokenReductionConfig,
     language_hint: Option<String>,
 ) -> Result<Vec<String>> {
+    let texts_refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
     let config_json =
         serde_json::to_string(&config).map_err(|e| napi::Error::new(napi::Status::GenericFailure, e.to_string()))?;
     let config_core: kreuzberg::TokenReductionConfig = serde_json::from_str(&config_json)
         .map_err(|e| napi::Error::new(napi::Status::GenericFailure, e.to_string()))?;
-    kreuzberg::text::batch_reduce_tokens(&texts, &config_core, language_hint.as_deref())
+    kreuzberg::text::batch_reduce_tokens(&texts_refs, &config_core, language_hint.as_deref())
         .map_err(|e| napi::Error::new(napi::Status::GenericFailure, e.to_string()))
 }
 
@@ -3470,11 +3471,12 @@ pub fn chunk_text_with_heading_source(
 #[allow(clippy::missing_errors_doc)]
 #[napi(js_name = "chunkTextsBatch")]
 pub fn chunk_texts_batch(texts: Vec<String>, config: JsChunkingConfig) -> Result<Vec<JsChunkingResult>> {
+    let texts_refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
     let config_json =
         serde_json::to_string(&config).map_err(|e| napi::Error::new(napi::Status::GenericFailure, e.to_string()))?;
     let config_core: kreuzberg::ChunkingConfig = serde_json::from_str(&config_json)
         .map_err(|e| napi::Error::new(napi::Status::GenericFailure, e.to_string()))?;
-    kreuzberg::chunking::core::chunk_texts_batch(&texts, &config_core)
+    kreuzberg::chunking::core::chunk_texts_batch(&texts_refs, &config_core)
         .map(|val| val.into_iter().map(Into::into).collect())
         .map_err(|e| napi::Error::new(napi::Status::GenericFailure, e.to_string()))
 }
@@ -5585,7 +5587,7 @@ impl From<kreuzberg::ChunkMetadata> for JsChunkMetadata {
 impl From<JsExtractedImage> for kreuzberg::ExtractedImage {
     fn from(val: JsExtractedImage) -> Self {
         Self {
-            data: val.data.into(),
+            data: (val.data.into()).into(),
             format: Default::default(),
             image_index: val.image_index as usize,
             page_number: val.page_number.map(|v| v as usize),
@@ -5784,7 +5786,7 @@ impl From<JsEmailAttachment> for kreuzberg::EmailAttachment {
             mime_type: val.mime_type,
             size: val.size.map(|v| v as usize),
             is_image: val.is_image,
-            data: val.data.map(Into::into),
+            data: val.data.map(Into::into).map(Into::into),
         }
     }
 }
