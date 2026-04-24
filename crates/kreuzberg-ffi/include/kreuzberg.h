@@ -12190,4 +12190,19 @@ int32_t kreuzberg_register_ocr_backend(const char *name,
                                        const void *user_data,
                                        char **out_error);
 
+/**
+ * Unregister a previously registered C plugin by name.
+ *
+ * # Parameters
+ *
+ * - `name`: null-terminated UTF-8 plugin name. Must not be null.
+ * - `out_error`: receives a heap-allocated error string on failure.
+ *
+ * # Safety
+ *
+ * `name` must point to a valid null-terminated C string.
+ */
+int32_t kreuzberg_unregister_ocr_backend(const char *name,
+                                         char **out_error);
+
 #endif  /* KREUZBERG_H */

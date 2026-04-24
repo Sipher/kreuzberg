@@ -15140,7 +15140,7 @@ pub fn batch_reduce_tokens(
     let config_core: kreuzberg::TokenReductionConfig =
         serde_wasm_bindgen::from_value::<kreuzberg::TokenReductionConfig>(config)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let result = kreuzberg::text::batch_reduce_tokens(&texts, &config_core, language_hint.as_deref())
+    let result = kreuzberg::text::batch_reduce_tokens(&texts_refs, &config_core, language_hint.as_deref())
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
     Ok(result)
 }
@@ -15428,7 +15428,7 @@ pub fn chunk_text_with_heading_source(
 pub fn chunk_texts_batch(texts: Vec<String>, config: JsValue) -> Result<Vec<WasmChunkingResult>, JsValue> {
     let config_core: kreuzberg::ChunkingConfig = serde_wasm_bindgen::from_value::<kreuzberg::ChunkingConfig>(config)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let result = kreuzberg::chunking::core::chunk_texts_batch(&texts, &config_core)
+    let result = kreuzberg::chunking::core::chunk_texts_batch(&texts_refs, &config_core)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
     Ok(result.into_iter().map(Into::into).collect())
 }
@@ -17462,7 +17462,7 @@ impl From<kreuzberg::ChunkMetadata> for WasmChunkMetadata {
 impl From<WasmExtractedImage> for kreuzberg::ExtractedImage {
     fn from(val: WasmExtractedImage) -> Self {
         Self {
-            data: val.data.into(),
+            data: (val.data.into()).into(),
             format: Default::default(),
             image_index: val.image_index,
             page_number: val.page_number,
@@ -17664,7 +17664,7 @@ impl From<WasmEmailAttachment> for kreuzberg::EmailAttachment {
             mime_type: val.mime_type,
             size: val.size,
             is_image: val.is_image,
-            data: val.data.map(Into::into),
+            data: val.data.map(Into::into).map(Into::into),
         }
     }
 }
