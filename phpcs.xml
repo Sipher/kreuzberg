@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<ruleset name="Kreuzberg">
+    <description>PHP Code Sniffer configuration for kreuzberg PHP bindings.</description>
+    <ini name="memory_limit" value="1G"/>
+    <rule ref="PSR2">
+        <!-- Generated binding code has long lines that cannot be auto-wrapped -->
+        <exclude name="Generic.Files.LineLength"/>
+        <!-- Generated stubs bundle all classes into a single file -->
+        <exclude name="PSR1.Classes.ClassDeclaration.MultipleClasses"/>
+    </rule>
+</ruleset>

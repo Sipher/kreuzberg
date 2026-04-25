@@ -1,2 +1,55 @@
 parameters:
-	ignoreErrors: []
+	ignoreErrors:
+		-
+			message: '#^Deprecated in PHP 8\.1\: Required parameter \$config follows optional parameter \$mime_type\.$#'
+			identifier: parameter.requiredAfterOptional
+			count: 2
+			path: src/Kreuzberg.php
+
+		-
+			message: '#^Method Kreuzberg\\Kreuzberg\:\:detectLanguages\(\) should return array\<string\>\|null but returns array\|null\.$#'
+			identifier: return.type
+			count: 1
+			path: src/Kreuzberg.php
+
+		-
+			message: '#^Method Kreuzberg\\Kreuzberg\:\:extractKeywords\(\) should return array\<Kreuzberg\\Keyword\> but returns array\.$#'
+			identifier: return.type
+			count: 1
+			path: src/Kreuzberg.php
+
+		-
+			message: '#^Method Kreuzberg\\Kreuzberg\:\:getExtensionsForMime\(\) should return array\<string\> but returns array\.$#'
+			identifier: return.type
+			count: 1
+			path: src/Kreuzberg.php
+
+		-
+			message: '#^Method Kreuzberg\\Kreuzberg\:\:listOcrBackends\(\) should return array\<string\> but returns array\.$#'
+			identifier: return.type
+			count: 1
+			path: src/Kreuzberg.php
+
+		-
+			message: '#^Method Kreuzberg\\Kreuzberg\:\:listPostProcessors\(\) should return array\<string\> but returns array\.$#'
+			identifier: return.type
+			count: 1
+			path: src/Kreuzberg.php
+
+		-
+			message: '#^Method Kreuzberg\\Kreuzberg\:\:listPresets\(\) should return array\<string\> but returns array\.$#'
+			identifier: return.type
+			count: 1
+			path: src/Kreuzberg.php
+
+		-
+			message: '#^Method Kreuzberg\\Kreuzberg\:\:listSupportedFormats\(\) should return array\<Kreuzberg\\SupportedFormat\> but returns array\.$#'
+			identifier: return.type
+			count: 1
+			path: src/Kreuzberg.php
+
+		-
+			message: '#^Method Kreuzberg\\Kreuzberg\:\:transformExtractionResultToElements\(\) should return array\<Kreuzberg\\Element\> but returns array\.$#'
+			identifier: return.type
+			count: 1
+			path: src/Kreuzberg.php

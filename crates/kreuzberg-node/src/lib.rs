@@ -4876,13 +4876,13 @@ impl From<kreuzberg::FileExtractionConfig> for JsFileExtractionConfig {
 impl From<JsImageExtractionConfig> for kreuzberg::ImageExtractionConfig {
     fn from(val: JsImageExtractionConfig) -> Self {
         Self {
-            extract_images: val.extract_images.unwrap_or_default(),
-            target_dpi: val.target_dpi.unwrap_or_default(),
-            max_image_dimension: val.max_image_dimension.unwrap_or_default(),
-            inject_placeholders: val.inject_placeholders.unwrap_or_default(),
-            auto_adjust_dpi: val.auto_adjust_dpi.unwrap_or_default(),
-            min_dpi: val.min_dpi.unwrap_or_default(),
-            max_dpi: val.max_dpi.unwrap_or_default(),
+            extract_images: val.extract_images.unwrap_or(true),
+            target_dpi: val.target_dpi.unwrap_or(300),
+            max_image_dimension: val.max_image_dimension.unwrap_or(4096),
+            inject_placeholders: val.inject_placeholders.unwrap_or(true),
+            auto_adjust_dpi: val.auto_adjust_dpi.unwrap_or(true),
+            min_dpi: val.min_dpi.unwrap_or(72),
+            max_dpi: val.max_dpi.unwrap_or(600),
             max_images_per_page: val.max_images_per_page,
         }
     }
