@@ -36,7 +36,6 @@ pub struct PdfImageExtractor {
 /// | `CCITTFaxDecode`| Pass through (bilevel fax — no full decode)                 | `"ccitt"`   |
 /// | JBIG2Decode    | Pass through                                                 | `"jbig2"`   |
 /// | unknown / none | Attempt format detection via magic bytes, else pass through  | detected or `"raw"` |
-#[cfg(feature = "pdf")]
 #[allow(clippy::too_many_arguments)]
 fn decode_image_data(
     raw: &[u8],
@@ -123,7 +122,6 @@ fn detect_image_format(data: &[u8]) -> String {
 /// For Indexed (palette-based) color spaces, each pixel byte is a palette index.
 /// If `palette` is provided, indices are expanded to RGB (or the base color space)
 /// before PNG encoding. Otherwise, indices are treated as grayscale values.
-#[cfg(feature = "pdf")]
 fn decode_flate_to_png(
     raw: &[u8],
     color_space: Option<&str>,
@@ -292,7 +290,6 @@ fn decode_flate_to_png(
 /// index, and `lookup` is the palette data (inline string or stream reference).
 ///
 /// Returns `(palette_bytes, base_channels)` if extraction succeeds.
-#[cfg(feature = "pdf")]
 fn extract_indexed_palette(dict: &lopdf::Dictionary, document: &Document) -> Option<(Vec<u8>, u32)> {
     use lopdf::Object;
 
@@ -359,7 +356,6 @@ fn extract_indexed_palette(dict: &lopdf::Dictionary, document: &Document) -> Opt
 
 /// Extract raw palette bytes from the lookup element of an Indexed color space.
 /// The lookup can be an inline string/hex-string or a reference to a stream object.
-#[cfg(feature = "pdf")]
 fn extract_palette_data(lookup: &lopdf::Object, document: &Document) -> Option<Vec<u8>> {
     use lopdf::Object;
 
@@ -405,49 +401,170 @@ impl PdfImageExtractor {
         let pages = self.document.get_pages();
 
         for (page_num, page_id) in pages.iter() {
-            let images = self
-                .document
-                .get_page_images(*page_id)
-                .map_err(|e| PdfError::MetadataExtractionFailed(format!("Failed to get page images: {}", e)))?;
+            // get_page_resources traverses the parent chain, handling inherited Resources
+            let (resource_dict, resource_ids) = match self.document.get_page_resources(*page_id) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(page = page_num, error = %e, "Failed to get page resources; skipping page");
+                    continue;
+                }
+            };
 
-            for (img_index, img) in images.iter().enumerate() {
-                let filters = img.filters.clone().unwrap_or_default();
-
-                #[cfg(feature = "pdf")]
-                let (palette, palette_base_channels) = extract_indexed_palette(img.origin_dict, &self.document)
-                    .map(|(p, ch)| (Some(p), ch))
-                    .unwrap_or((None, 0));
-
-                #[cfg(feature = "pdf")]
-                let (data, decoded_format) = decode_image_data(
-                    img.content,
-                    &filters,
-                    img.color_space.as_deref(),
-                    img.width,
-                    img.height,
-                    img.bits_per_component,
-                    palette.as_deref(),
-                    palette_base_channels,
-                );
-
-                #[cfg(not(feature = "pdf"))]
-                let (data, decoded_format) = (Bytes::from(img.content.to_vec()), "raw".to_string());
-
-                all_images.push(PdfImage {
-                    page_number: *page_num as usize,
-                    image_index: img_index + 1,
-                    width: img.width,
-                    height: img.height,
-                    color_space: img.color_space.clone(),
-                    bits_per_component: img.bits_per_component,
-                    filters,
-                    data,
-                    decoded_format,
-                });
+            // Collect all XObject IDs from page resources (inline dict + referenced dicts)
+            let mut xobj_ids: Vec<lopdf::ObjectId> = Vec::new();
+            if let Some(res) = resource_dict {
+                xobj_ids.extend(self.xobj_ids_from_resources(res));
             }
+            for res_id in resource_ids {
+                if let Ok(res) = self.document.get_dictionary(res_id) {
+                    xobj_ids.extend(self.xobj_ids_from_resources(res));
+                }
+            }
+
+            let mut seen = std::collections::HashSet::new();
+            self.collect_images_from_xobjs(xobj_ids, *page_num as usize, &mut seen, &mut all_images);
         }
 
         Ok(all_images)
+    }
+
+    /// Collect all XObject object IDs referenced by a resources dictionary.
+    fn xobj_ids_from_resources(&self, res: &lopdf::Dictionary) -> Vec<lopdf::ObjectId> {
+        use lopdf::Object;
+        let xobj = match res.get(b"XObject") {
+            Ok(Object::Dictionary(d)) => {
+                return d.iter().filter_map(|(_, v)| v.as_reference().ok()).collect();
+            }
+            Ok(Object::Reference(id)) => match self.document.get_dictionary(*id) {
+                Ok(d) => d,
+                Err(_) => return vec![],
+            },
+            _ => return vec![],
+        };
+        xobj.iter().filter_map(|(_, v)| v.as_reference().ok()).collect()
+    }
+
+    /// Collect XObject IDs from a stream's inline Resources dict (used for Form XObjects).
+    fn xobj_ids_from_stream_resources(&self, stream_dict: &lopdf::Dictionary) -> Vec<lopdf::ObjectId> {
+        use lopdf::Object;
+        match stream_dict.get(b"Resources") {
+            Ok(Object::Dictionary(d)) => self.xobj_ids_from_resources(d),
+            Ok(Object::Reference(id)) => match self.document.get_dictionary(*id) {
+                Ok(d) => self.xobj_ids_from_resources(d),
+                Err(_) => vec![],
+            },
+            _ => vec![],
+        }
+    }
+
+    /// Walk a list of XObject IDs, extracting Image XObjects and recursing into Form XObjects.
+    fn collect_images_from_xobjs(
+        &self,
+        xobj_ids: Vec<lopdf::ObjectId>,
+        page_num: usize,
+        seen: &mut std::collections::HashSet<lopdf::ObjectId>,
+        images: &mut Vec<PdfImage>,
+    ) {
+        for id in xobj_ids {
+            if !seen.insert(id) {
+                continue; // prevent cycles in Form XObject references
+            }
+
+            // Extract all needed data while the stream borrow is live, then drop it
+            let (subtype, opt_image, nested_ids) = {
+                let Ok(stream) = self.document.get_object(id).and_then(|o| o.as_stream()) else {
+                    continue;
+                };
+                let Ok(subtype_bytes) = stream.dict.get(b"Subtype").and_then(|o| o.as_name().map(<[u8]>::to_vec)) else {
+                    continue;
+                };
+
+                let opt_img = if subtype_bytes == b"Image" {
+                    let img_index = images.len() + 1;
+                    self.extract_image_from_stream(stream, page_num, img_index)
+                } else {
+                    None
+                };
+
+                let nested = if subtype_bytes == b"Form" {
+                    self.xobj_ids_from_stream_resources(&stream.dict)
+                } else {
+                    vec![]
+                };
+
+                (subtype_bytes, opt_img, nested)
+                // stream borrow ends here
+            };
+
+            if let Some(img) = opt_image {
+                images.push(img);
+            } else if subtype == b"Form" {
+                self.collect_images_from_xobjs(nested_ids, page_num, seen, images);
+            }
+        }
+    }
+
+    /// Extract image metadata and decoded bytes from a PDF image stream.
+    fn extract_image_from_stream(
+        &self,
+        stream: &lopdf::Stream,
+        page_num: usize,
+        img_index: usize,
+    ) -> Option<PdfImage> {
+        use lopdf::Object;
+        let dict = &stream.dict;
+
+        let width = dict.get(b"Width").ok()?.as_i64().ok()?;
+        let height = dict.get(b"Height").ok()?.as_i64().ok()?;
+
+        let color_space = match dict.get(b"ColorSpace") {
+            Ok(Object::Array(arr)) => arr
+                .first()
+                .and_then(|o| o.as_name().ok())
+                .map(|n| String::from_utf8_lossy(n).into_owned()),
+            Ok(Object::Name(n)) => Some(String::from_utf8_lossy(n).into_owned()),
+            _ => None,
+        };
+
+        let bits_per_component = dict.get(b"BitsPerComponent").ok().and_then(|o| o.as_i64().ok());
+
+        let filters = match dict.get(b"Filter") {
+            Ok(Object::Array(arr)) => arr
+                .iter()
+                .filter_map(|o| o.as_name().ok())
+                .map(|n| String::from_utf8_lossy(n).into_owned())
+                .collect(),
+            Ok(Object::Name(n)) => vec![String::from_utf8_lossy(n).into_owned()],
+            _ => vec![],
+        };
+
+        let (palette, palette_base_channels) = extract_indexed_palette(dict, &self.document)
+            .map(|(p, ch)| (Some(p), ch))
+            .unwrap_or((None, 0));
+
+        let (data, decoded_format) = decode_image_data(
+            &stream.content,
+            &filters,
+            color_space.as_deref(),
+            width,
+            height,
+            bits_per_component,
+            palette.as_deref(),
+            palette_base_channels,
+        );
+
+
+        Some(PdfImage {
+            page_number: page_num,
+            image_index: img_index,
+            width,
+            height,
+            color_space,
+            bits_per_component,
+            filters,
+            data,
+            decoded_format,
+        })
     }
 }
 
@@ -461,7 +578,6 @@ pub(crate) fn extract_images_from_pdf(pdf_bytes: &[u8]) -> Result<Vec<PdfImage>>
 /// chains internally.
 ///
 /// Returns the number of images successfully re-extracted.
-#[cfg(feature = "pdf")]
 pub(crate) fn reextract_raw_images_via_pdfium(pdf_bytes: &[u8], images: &mut [PdfImage]) -> Result<u32> {
     use image::ImageEncoder;
     use pdfium_render::prelude::*;
@@ -529,6 +645,48 @@ pub(crate) fn reextract_raw_images_via_pdfium(pdf_bytes: &[u8], images: &mut [Pd
 mod tests {
     use super::*;
 
+    fn test_pdf_path(filename: &str) -> std::path::PathBuf {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        manifest_dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("test_documents/pdf")
+            .join(filename)
+    }
+
+    /// Regression test for inherited Resources (Bug 1 from issue #802).
+    ///
+    /// nougat_024.pdf has Resources on the parent Pages node, not the individual page dict.
+    /// lopdf's `get_page_images` fails silently on such pages; our fix uses
+    /// `get_page_resources` which traverses the parent chain.
+    #[test]
+    fn test_extract_images_inherited_resources() {
+        let pdf_bytes = std::fs::read(test_pdf_path("nougat_024.pdf")).expect("test PDF must exist");
+        let images = extract_images_from_pdf(&pdf_bytes).expect("should not error on valid PDF");
+        assert_eq!(
+            images.len(),
+            1,
+            "nougat_024.pdf has one image inherited via the Pages Resources node"
+        );
+    }
+
+    /// Regression test for images nested inside Form XObjects (Bug 2 from issue #802).
+    ///
+    /// nougat_040.pdf has images wrapped in Form XObjects on several pages.
+    /// lopdf's `get_page_images` skips Form XObjects; our fix recurses into them.
+    #[test]
+    fn test_extract_images_inside_form_xobjects() {
+        let pdf_bytes = std::fs::read(test_pdf_path("nougat_040.pdf")).expect("test PDF must exist");
+        let images = extract_images_from_pdf(&pdf_bytes).expect("should not error on valid PDF");
+        assert!(
+            images.len() >= 8,
+            "nougat_040.pdf has 7 images inside Form XObjects plus 1 direct image; got {}",
+            images.len()
+        );
+    }
+
     #[test]
     fn test_extractor_creation() {
         let result = PdfImageExtractor::new(b"not a pdf");
@@ -565,7 +723,6 @@ mod tests {
         assert_eq!(detect_image_format(b"\x00\x01\x02\x03"), "raw");
     }
 
-    #[cfg(feature = "pdf")]
     #[test]
     fn test_decode_dct_passthrough() {
         let jpeg_bytes = b"\xff\xd8\xff\xe0fake_jpeg";
@@ -575,7 +732,6 @@ mod tests {
         assert_eq!(data.as_ref(), jpeg_bytes);
     }
 
-    #[cfg(feature = "pdf")]
     #[test]
     fn test_decode_jpx_passthrough() {
         let jpx_bytes = b"\x00\x00\x00\x0cjP  fake_jpx";
@@ -585,7 +741,6 @@ mod tests {
         assert_eq!(data.as_ref(), jpx_bytes);
     }
 
-    #[cfg(feature = "pdf")]
     #[test]
     fn test_decode_unknown_filter_passthrough() {
         let raw_bytes = b"\x00\x01\x02\x03";
@@ -595,7 +750,6 @@ mod tests {
         assert_eq!(data.as_ref(), raw_bytes);
     }
 
-    #[cfg(feature = "pdf")]
     #[test]
     fn test_decode_no_filter_uses_detection() {
         let jpeg_bytes = b"\xff\xd8\xff\xe0fake";
@@ -605,7 +759,6 @@ mod tests {
         assert_eq!(data.as_ref(), jpeg_bytes);
     }
 
-    #[cfg(feature = "pdf")]
     #[test]
     fn test_decode_flate_valid_rgb_image() {
         use flate2::Compression;
@@ -644,7 +797,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "pdf")]
     #[test]
     fn test_decode_flate_indexed_with_palette() {
         use flate2::Compression;
@@ -675,7 +827,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "pdf")]
     #[test]
     fn test_decode_flate_indexed_without_palette_grayscale_fallback() {
         use flate2::Compression;
