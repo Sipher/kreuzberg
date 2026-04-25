@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **#802**: PDF Image Extraction failures resolved. Updated `PdfImageExtractor` to traverse inherited `Resources` on parent `Pages` nodes and recursively drill down into nested `Form` XObjects to reliably locate embedded images. Fixed edge-cases where images within forms or with inherited resources were silently dropped.
+
+---
+
 ## [4.9.5] - 2026-04-23
 
 ### Fixed
